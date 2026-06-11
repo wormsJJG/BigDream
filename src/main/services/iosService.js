@@ -74,17 +74,66 @@ function getDirectoryStats(fs, path, dirPath) {
 async function removeDirectorySafe(fs, targetPath) {
     if (!targetPath) return false;
 
+    const nodePath = require('path');
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const candidates = [
+        targetPath,
+        process.platform === 'win32' ? nodePath.toNamespacedPath(targetPath) : targetPath
+    ].filter((value, index, arr) => value && arr.indexOf(value) === index);
+
+    let lastError = null;
+
+    for (const candidate of candidates) {
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            try {
+                await fs.promises.rm(candidate, {
+                    recursive: true,
+                    force: true,
+                    maxRetries: 8,
+                    retryDelay: 700
+                });
+
+                if (!fs.existsSync(targetPath)) {
+                    return true;
+                }
+            } catch (err) {
+                if (err && err.code === 'ENOENT') return false;
+                lastError = err;
+            }
+
+            await sleep(600);
+        }
+    }
+
+    // If direct removal fails because Windows still sees a handle or a long path,
+    // move the backup out of the active UDID path first, then retry deletion there.
+    const pendingPath = `${targetPath}.delete-pending-${Date.now()}`;
     try {
-        await fs.promises.rm(targetPath, {
+        if (fs.existsSync(targetPath)) {
+            await fs.promises.rename(targetPath, pendingPath);
+        }
+
+        const pendingCandidate = process.platform === 'win32'
+            ? nodePath.toNamespacedPath(pendingPath)
+            : pendingPath;
+
+        await fs.promises.rm(pendingCandidate, {
             recursive: true,
             force: true,
-            maxRetries: 3,
-            retryDelay: 300
+            maxRetries: 12,
+            retryDelay: 1000
         });
-        return true;
+
+        if (!fs.existsSync(pendingPath)) {
+            return true;
+        }
+
+        const err = new Error(`Backup directory moved but could not be fully removed: ${pendingPath}`);
+        err.pendingPath = pendingPath;
+        throw err;
     } catch (err) {
         if (err && err.code === 'ENOENT') return false;
-        throw err;
+        throw (err || lastError || new Error(`Failed to remove directory: ${targetPath}`));
     }
 }
 
@@ -132,7 +181,7 @@ function normalizeIosProgressPolicy(v) {
     return s === 'random_20_30' ? 'random_20_30' : 'real';
 }
 
-function spawnWithLineStream(command, args, { onLine, cwd, shell } = {}) {
+function spawnWithLineStream(command, args, { onLine, cwd, shell, onStart } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(command, args || [], {
             cwd: cwd || undefined,
@@ -142,32 +191,78 @@ function spawnWithLineStream(command, args, { onLine, cwd, shell } = {}) {
 
         let stdoutBuf = '';
         let stderrBuf = '';
+        let stdoutAll = '';
+        let stderrAll = '';
+        const lines = [];
+        const MAX_LINES = 80;
+        let settled = false;
+
+        const kill = () => {
+            try { child.kill('SIGTERM'); } catch (_e) { }
+            if (process.platform === 'win32' && child.pid) {
+                try {
+                    spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+                } catch (_e) { }
+            }
+        };
+
+        try {
+            if (typeof onStart === 'function') {
+                onStart({ child, kill });
+            }
+        } catch (_e) { }
 
         const flush = (buf, isErr) => {
             // Some tools print progress with carriage returns (\r) without newlines.
             const parts = String(buf).split(/[\r\n]+/);
             const last = parts.pop();
             for (const line of parts) {
-                if (line && onLine) onLine(line, isErr);
+                if (!line) continue;
+                lines.push(line);
+                while (lines.length > MAX_LINES) lines.shift();
+                if (onLine) onLine(line, isErr);
             }
             return last || '';
         };
 
+        const rememberLine = (line, isErr) => {
+            if (!line) return;
+            lines.push(line);
+            while (lines.length > MAX_LINES) lines.shift();
+            if (onLine) onLine(line, isErr);
+        };
+
         if (child.stdout) {
             child.stdout.on('data', (chunk) => {
-                stdoutBuf += chunk.toString();
+                const text = chunk.toString();
+                stdoutAll += text;
+                stdoutBuf += text;
                 stdoutBuf = flush(stdoutBuf, false);
             });
         }
         if (child.stderr) {
             child.stderr.on('data', (chunk) => {
-                stderrBuf += chunk.toString();
+                const text = chunk.toString();
+                stderrAll += text;
+                stderrBuf += text;
                 stderrBuf = flush(stderrBuf, true);
             });
         }
 
-        child.on('error', (err) => reject(err));
-        child.on('close', (code) => resolve({ code }));
+        child.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        });
+        child.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            stdoutBuf = flush(stdoutBuf, false);
+            stderrBuf = flush(stderrBuf, true);
+            rememberLine(stdoutBuf, false);
+            rememberLine(stderrBuf, true);
+            resolve({ code, stdout: stdoutAll, stderr: stderrAll, lines });
+        });
     });
 }
 
@@ -181,7 +276,7 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
         }
 
         try {
-            const output = await Utils.runCommand(`"${pairTool}" validate -u ${udid}`);
+            const output = await Utils.runCommand(`"${pairTool}" -u ${udid} validate`);
             const normalized = String(output || '').trim().toLowerCase();
             const isValidated =
                 normalized.includes('success') ||
@@ -360,7 +455,23 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                     if (fs.existsSync(specificBackupPath)) {
                         await removeDirectorySafe(fs, specificBackupPath);
                     }
+                    if (fs.existsSync(specificBackupPath)) {
+                        throw new Error('이전 iOS 백업 폴더를 삭제하지 못했습니다. 프로그램을 재시작한 뒤 다시 시도해주세요.');
+                    }
                     if (!fs.existsSync(TEMP_BACKUP)) fs.mkdirSync(TEMP_BACKUP, { recursive: true });
+
+                    const assertTargetDeviceConnected = async () => {
+                        const out = await Utils.runCommand(`"${CONFIG.PATHS.IOS_ID}" -l`);
+                        const udids = String(out || '')
+                            .split(/\s+/)
+                            .map(v => v.trim())
+                            .filter(Boolean);
+                        if (!udids.includes(udid)) {
+                            throw new Error('선택한 iOS 기기를 찾을 수 없습니다. 케이블 연결과 신뢰 승인을 확인해주세요.');
+                        }
+                    };
+
+                    await assertTargetDeviceConnected();
 
                     // ✅ iOS 백업 진행률 정책
                     // - 백업 단계는 실제 데이터 수집 상태 그대로 보여준다.
@@ -664,6 +775,7 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
 
                                 if (deltaBytes >= 8 * MB) {
                                     lastMeaningfulGrowthAt = now;
+                                    markBackupActivity();
                                 }
 
                                 const instantRate = deltaBytes / dt;
@@ -813,6 +925,14 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
 
                     let disconnected = false;
                     let watch = null;
+                    let backupTimedOut = false;
+                    let backupProcessControl = null;
+                    let backupCommandFailure = null;
+                    let lastBackupActivityAt = Date.now();
+                    const BACKUP_STALL_TIMEOUT_MS = 7 * 60 * 1000;
+                    const markBackupActivity = () => {
+                        lastBackupActivityAt = Date.now();
+                    };
 
                     try {
                         startTicker();
@@ -825,14 +945,17 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                         let watchBusy = false;
 
                         watch = setInterval(async () => {
-                            if (disconnected || watchBusy) return;
+                            if (disconnected || backupTimedOut || watchBusy) return;
                             watchBusy = true;
 
                             try {
                                 const out = await Utils.runCommand(`"${CONFIG.PATHS.IOS_ID}" -l`);
-                                const udids = String(out || '').trim();
+                                const udids = String(out || '')
+                                    .split(/\s+/)
+                                    .map(v => v.trim())
+                                    .filter(Boolean);
 
-                                if (!udids) {
+                                if (!udids.includes(udid)) {
                                     disconnected = true;
                                     safeEmit(onProgress, {
                                         step: 1,
@@ -845,6 +968,20 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
 
                                     try { await Utils.runCommand('taskkill /F /IM idevicebackup2.exe /T').catch(() => { }); } catch (_e) { }
                                     try { await Utils.runCommand('taskkill /F /IM ideviceinfo.exe /T').catch(() => { }); } catch (_e) { }
+                                } else if ((Date.now() - lastBackupActivityAt) > BACKUP_STALL_TIMEOUT_MS) {
+                                    backupTimedOut = true;
+                                    safeEmit(onProgress, {
+                                        step: 1,
+                                        totalSteps: 2,
+                                        stage: 'backup',
+                                        trustConfirmed: true,
+                                        percent: Math.max(0, Math.min(99, lastPct)),
+                                        message: '⚠️ iOS 백업 응답이 없습니다. 아이폰 잠금/신뢰 승인/케이블 상태를 확인해주세요.'
+                                    });
+                                    if (backupProcessControl && typeof backupProcessControl.kill === 'function') {
+                                        backupProcessControl.kill();
+                                    }
+                                    try { await Utils.runCommand('taskkill /F /IM idevicebackup2.exe /T').catch(() => { }); } catch (_e) { }
                                 }
                             } catch (_e) {
 
@@ -855,9 +992,14 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
 
                         const backupRun = await spawnWithLineStream(
                             IOS_BACKUP,
-                            ['backup', '--full', TEMP_BACKUP, '-u', udid],
+                            ['-u', udid, 'backup', '--full', TEMP_BACKUP],
                             {
+                                onStart: (control) => {
+                                    backupProcessControl = control;
+                                    markBackupActivity();
+                                },
                                 onLine: (line) => {
+                                    markBackupActivity();
                                     const parsed = parseBackupProgressLine(line);
                                     if (!parsed) return;
                                     if (parsed.total < 100) return;
@@ -927,12 +1069,20 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                         }
 
                         if (backupRun && Number.isFinite(backupRun.code) && backupRun.code !== 0) {
-                            console.warn(`[iOS] idevicebackup2 종료 코드 경고: ${backupRun.code}`);
+                            const detail = [
+                                backupRun.stderr,
+                                backupRun.stdout,
+                                Array.isArray(backupRun.lines) ? backupRun.lines.join('\n') : ''
+                            ].filter(Boolean).join('\n').trim();
+                            const tail = detail.split(/\r?\n/).filter(Boolean).slice(-8).join('\n');
+                            backupCommandFailure = { code: backupRun.code, tail };
+                            console.warn(`[iOS] idevicebackup2 종료 코드 경고: ${backupRun.code}${tail ? `\n${tail}` : ''}`);
                         }
 
                         console.log('[iOS] 백업 명령어 수행 완료.');
                     } catch (_backupErr) {
-                        console.warn('[iOS] 백업 종료 과정에서 경고가 발생했으나, 데이터 무결성을 확인합니다...');
+                        console.warn('[iOS] 백업 종료 과정에서 오류가 발생했습니다:', _backupErr?.message || _backupErr);
+                        throw _backupErr;
                     } finally {
                         stopTicker();
                         if (watch) clearInterval(watch);
@@ -944,8 +1094,25 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                     if (disconnected) {
                         throw new Error('iOS 기기 연결이 끊겼습니다. 케이블 연결 상태를 확인하고 다시 시도해주세요.');
                     }
+                    if (backupTimedOut) {
+                        throw new Error('iOS 백업 응답이 없습니다. 아이폰 잠금 해제, 이 컴퓨터 신뢰 승인, 케이블/Apple 드라이버 상태를 확인한 뒤 다시 시도해주세요.');
+                    }
 
-                    isBackupComplete = fs.existsSync(path.join(specificBackupPath, 'Status.plist'));
+                    const backupStatusPath = path.join(specificBackupPath, 'Status.plist');
+                    const backupManifestPath = path.join(specificBackupPath, 'Manifest.db');
+                    const completedStat = getDirectoryStats(fs, path, specificBackupPath);
+                    isBackupComplete = fs.existsSync(backupStatusPath)
+                        && fs.existsSync(backupManifestPath)
+                        && completedStat.files >= MIN_MEANINGFUL_BACKUP_FILES
+                        && completedStat.bytes >= MIN_MEANINGFUL_BACKUP_BYTES;
+
+                    if (backupCommandFailure) {
+                        if (isBackupComplete) {
+                            console.warn('[iOS] idevicebackup2 reported a non-zero exit code, but backup artifacts are complete. Continuing with MVT analysis.');
+                        } else {
+                            throw new Error(`iOS 백업 파일이 완성되지 않았습니다. 아이폰 잠금 해제, 신뢰 승인, 케이블 연결 상태를 확인한 뒤 다시 시도해주세요. (종료 코드: ${backupCommandFailure.code})`);
+                        }
+                    }
                 }
 
                 if (!isBackupComplete) {
@@ -1185,7 +1352,7 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                 return results;
             } catch (err) {
                 console.error('iOS 검사 프로세스 오류:', err.message);
-                return { error: '검사 실패: ' + err.message };
+                return { error: err.message || 'iOS 검사 중 오류가 발생했습니다.' };
             }
         },
 
@@ -1205,6 +1372,11 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                 if (!exists) {
                     return { success: true, deleted: false, message: '삭제할 백업 폴더가 없습니다.' };
                 }
+
+                try {
+                    await Utils.runCommand('taskkill /F /IM idevicebackup2.exe /T').catch(() => { });
+                    await Utils.runCommand('taskkill /F /IM ideviceinfo.exe /T').catch(() => { });
+                } catch (_e) { }
 
                 await removeDirectorySafe(fs, specificPath);
                 console.log('[Security] 배포 모드: 백업 데이터 파기 성공.');

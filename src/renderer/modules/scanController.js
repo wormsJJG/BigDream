@@ -61,6 +61,38 @@ export function initScanController(ctx) {
         el.classList.toggle('hidden', shouldHide);
     }
 
+    function normalizeUserErrorMessage(error) {
+        const raw = String(error?.message || error || '').trim();
+        if (!raw) return '알 수 없는 오류가 발생했습니다.';
+
+        const knownMessages = [
+            'iOS 기기 식별값을 확인할 수 없습니다. 기기를 다시 연결한 뒤 검사를 시작해주세요.',
+            '이전 iOS 백업 폴더를 삭제하지 못했습니다. 프로그램을 재시작한 뒤 다시 시도해주세요.',
+            '선택한 iOS 기기를 찾을 수 없습니다. 케이블 연결과 신뢰 승인을 확인해주세요.',
+            'iOS 기기 연결이 끊겼습니다. 케이블 연결 상태를 확인하고 다시 시도해주세요.',
+            'iOS 백업 응답이 없습니다. 아이폰 잠금 해제, 이 컴퓨터 신뢰 승인, 케이블/Apple 드라이버 상태를 확인한 뒤 다시 시도해주세요.',
+            '백업 데이터가 생성되지 않았습니다. 아이폰 연결 상태를 확인해주세요.'
+        ];
+
+        for (const msg of knownMessages) {
+            if (raw.includes(msg)) return msg;
+        }
+
+        if (raw.includes('iOS 백업 파일이 완성되지 않았습니다')) {
+            return 'iOS 백업 파일이 완성되지 않았습니다. 아이폰 잠금 해제, 신뢰 승인, 케이블 연결 상태를 확인한 뒤 다시 시도해주세요.';
+        }
+
+        if (raw.includes('No UDID provided')) {
+            return 'iOS 기기 식별값을 확인할 수 없습니다. 기기를 다시 연결한 뒤 다시 시도해주세요.';
+        }
+
+        if (/idevicebackup2|MBErrorDomain|ErrorCode|Received\s+\d+\s+files|100%\s+Finished|Snapshot|Bad address/i.test(raw)) {
+            return 'iOS 백업 처리 중 오류가 발생했습니다. 아이폰 잠금 해제, 신뢰 승인, 케이블/Apple 드라이버 상태를 확인한 뒤 다시 시도해주세요.';
+        }
+
+        return raw.split(/\r?\n/).filter(Boolean)[0].slice(0, 220);
+    }
+
     // =========================================================
     // DOM helpers (no innerHTML / no inline-style rendering)
     // =========================================================
@@ -1248,7 +1280,12 @@ export function initScanController(ctx) {
                     ? (State.iosProgressMode || 'real')
                     : 'random_20_30';
 
-                const rawData = await window.electronAPI.runIosScan(State.currentUdid, {
+                const scanUdid = State.currentUdid;
+                if (!scanUdid) {
+                    throw new Error('iOS 기기 식별값을 확인할 수 없습니다. 기기를 다시 연결한 뒤 검사를 시작해주세요.');
+                }
+
+                const rawData = await window.electronAPI.runIosScan(scanUdid, {
                     progressPolicy: iosProgressPolicy,
                     userRole: State.userRole || 'user'
                 });
@@ -1259,12 +1296,15 @@ export function initScanController(ctx) {
                 await new Promise((resolve) => setTimeout(resolve, 400));
                 this.finishScan(data);
 
-                const finishedUdid = State.currentUdid;
-                console.log(`[Security] 검사 성공. 결과 화면 진입 후 10초 뒤 백업 삭제를 시도합니다. UDID=${finishedUdid}`);
+                console.log(`[Security] 검사 성공. 결과 화면 진입 후 10초 뒤 백업 삭제를 시도합니다. UDID=${scanUdid}`);
 
                 setTimeout(async () => {
                     try {
-                        const res = await window.electronAPI.deleteIosBackup(finishedUdid);
+                        if (!scanUdid) {
+                            console.warn('[Security] iOS backup deletion skipped: missing UDID');
+                            return;
+                        }
+                        const res = await window.electronAPI.deleteIosBackup(scanUdid);
 
                         if (res?.success && res?.deleted) {
                             await CustomUI.alert(
@@ -1285,7 +1325,7 @@ export function initScanController(ctx) {
                             자동으로 삭제하지 못했습니다.
 
                             개인정보 보호를 위해 백업 폴더 상태를 확인해주세요.
-                            오류: ${res?.error || '알 수 없는 오류'}`
+                            오류: ${normalizeUserErrorMessage(res?.error || '알 수 없는 오류')}`
                         );
                     } catch (err) {
                         await CustomUI.alert(
@@ -1295,7 +1335,7 @@ export function initScanController(ctx) {
                             오류가 발생했습니다.
 
                             개인정보 보호를 위해 백업 폴더 상태를 확인해주세요.
-                            오류: ${err?.message || err}`
+                            오류: ${normalizeUserErrorMessage(err)}`
                         );
                     }
                 }, 10000);
@@ -1622,10 +1662,11 @@ export function initScanController(ctx) {
             State.__bd_scanInProgress = false; // [Patch] scan aborted
 
             console.error(error);
-            this.endLogTransaction('error', error.message);
+            const message = normalizeUserErrorMessage(error);
+            this.endLogTransaction('error', message);
             const statusText = document.getElementById('scan-status-text');
             const statusBar = document.getElementById('progress-bar');
-            if (statusText) statusText.textContent = "오류: " + error.message;
+            if (statusText) statusText.textContent = "오류: " + message;
             if (statusBar) statusBar.style.backgroundColor = '#d9534f';
         }
     };
