@@ -36,6 +36,43 @@ export function initAuthSettings(ctx) {
         return role === 'admin';
     }
 
+    function isCredentialFailure(error) {
+        const code = String(error?.code || error?.message || '');
+        return code.includes('auth/invalid-credential')
+            || code.includes('auth/wrong-password')
+            || code.includes('auth/user-not-found')
+            || code.includes('LOCKED_ACCOUNT');
+    }
+
+    function appendAuditLog(payload) {
+        try {
+            window.electronAPI?.appendAuditLog?.({
+                type: 'auth',
+                ...payload
+            });
+        } catch (_e) { }
+    }
+
+    function getOfflineLoginFailureMessage(code) {
+        const normalized = String(code || '').trim();
+        const messages = {
+            NO_OFFLINE_ENTITLEMENT: "오프라인 사용 정보가 이 PC에 등록되어 있지 않습니다.\n온라인 상태에서 한 번 로그인해 오프라인 사용 PC를 등록해주세요.",
+            PC_MISMATCH: "이 계정의 오프라인 사용 PC가 현재 PC와 일치하지 않습니다.\n주 사용 PC가 바뀐 경우 관리자에게 오프라인 PC 변경을 요청해주세요.",
+            ACCOUNT_MISMATCH: "이 PC에 저장된 오프라인 계정과 입력한 계정이 다릅니다.\n등록된 계정으로 로그인하거나 온라인 상태에서 다시 등록해주세요.",
+            PASSWORD_MISMATCH: "오프라인 로그인 비밀번호가 일치하지 않습니다.\n마지막으로 온라인 로그인에 성공했던 비밀번호를 입력해주세요.",
+            LOCAL_ENCRYPTION_UNAVAILABLE: "이 Windows 사용자 환경에서는 로컬 암호화 저장소를 사용할 수 없습니다.\n오프라인 로그인을 사용할 수 없으니 온라인 상태에서 로그인해주세요."
+        };
+        return messages[normalized] || `오프라인 로그인에 실패했습니다.\n사유: ${normalized || '알 수 없는 오류'}\n온라인 상태에서 로그인하거나 관리자에게 문의해주세요.`;
+    }
+
+    function updateOfflineBadge() {
+        const badge = document.getElementById('offline-status-badge');
+        if (!badge) return;
+        const isOffline = Boolean(State.isOfflineMode);
+        badge.classList.toggle('hidden', !isOffline);
+        badge.style.display = isOffline ? 'flex' : 'none';
+    }
+
     //회사 정보 UI 업데이트 함수
     function updateAgencyDisplay() {
         const nameEl = document.getElementById('agency-name');
@@ -62,6 +99,7 @@ export function initAuthSettings(ctx) {
                 }
             }
         }
+        updateOfflineBadge();
     }
 
     // 다른 모듈(예: scanController)에서 회사/쿼터 UI를 갱신할 수 있도록 helper로 노출
@@ -122,14 +160,114 @@ export function initAuthSettings(ctx) {
                 // 4. 화면 전환 분기 처리
                 State.isLoggedIn = true;
                 State.userRole = role;
+                State.isOfflineMode = false;
 
                 const isAdmin = isAdminRole(role);
+
+                try {
+                    const pcRes = await window.electronAPI.getOfflinePcId();
+                    if (!pcRes?.success || !pcRes.pcId) {
+                        appendAuditLog({
+                            code: 'offline-pc-id-failed',
+                            message: '오프라인 PC 식별값 조회 실패',
+                            detail: pcRes?.error || ''
+                        });
+                    } else {
+                        const userRef = doc(null, "users", user.uid);
+                        const userSnap = await getDoc(userRef);
+                        const userData = userSnap.exists() ? userSnap.data() : {};
+                        const registeredPcId = userData.offlinePcId || userData.offlineDeviceId || null;
+
+                        if (registeredPcId && registeredPcId !== pcRes.pcId) {
+                            try { await window.electronAPI.clearOfflineEntitlement?.(); } catch (_e) { }
+                            appendAuditLog({
+                                code: 'offline-pc-mismatch',
+                                message: '다른 PC에 이미 등록된 계정이라 오프라인 권한 저장 생략',
+                                detail: 'offlinePcId mismatch'
+                            });
+                            await CustomUI.alert("이 계정은 다른 PC에 오프라인 사용 등록이 되어 있습니다.\n이 PC에서는 온라인 사용만 가능하며, 오프라인 사용 PC 변경은 관리자에게 요청해주세요.");
+                        } else {
+                            if (!registeredPcId) {
+                                await updateDoc(userRef, {
+                                    offlinePcId: pcRes.pcId,
+                                    offlinePcRegisteredAt: serverTimestamp()
+                                });
+                            }
+
+                            let syncedOfflineUseCount = 0;
+                            try {
+                                const localOffline = await window.electronAPI.loadOfflineEntitlement({
+                                    loginId: inputId,
+                                    password
+                                });
+
+                                const pendingConsumed = Math.max(0, Number(localOffline?.entitlement?.pendingConsumed || 0));
+                                if (localOffline?.success && localOffline.entitlement?.uid === user.uid && pendingConsumed > 0) {
+                                    const serverQuota = Math.max(0, Number(userData.quota || State.quota || 0));
+                                    const syncedQuota = Math.max(0, serverQuota - pendingConsumed);
+                                    await updateDoc(userRef, {
+                                        quota: syncedQuota,
+                                        offlineLastSyncedAt: serverTimestamp(),
+                                        offlineLastSyncedCount: pendingConsumed
+                                    });
+                                    State.quota = syncedQuota;
+                                    syncedOfflineUseCount = pendingConsumed;
+                                    appendAuditLog({
+                                        code: 'offline-usage-synced',
+                                        message: '온라인 복귀 시 오프라인 사용 횟수 서버 반영',
+                                        pendingConsumed,
+                                        quotaAfter: syncedQuota
+                                    });
+                                }
+                            } catch (syncError) {
+                                appendAuditLog({
+                                    code: 'offline-usage-sync-failed',
+                                    message: '온라인 복귀 시 오프라인 사용 횟수 서버 반영 실패',
+                                    detail: syncError?.message || String(syncError || '')
+                                });
+                                await CustomUI.alert("오프라인 사용 횟수를 서버에 반영하지 못했습니다.\n네트워크 상태를 확인한 뒤 다시 로그인해주세요.");
+                                throw syncError;
+                            }
+
+                            const saveOffline = await window.electronAPI.saveOfflineEntitlement({
+                                uid: user.uid,
+                                loginId: inputId,
+                                email,
+                                password,
+                                role,
+                                agencyName: State.agencyName,
+                                quota: State.quota,
+                                androidTargetMinutes: State.androidTargetMinutes,
+                                iosProgressMode: State.iosProgressMode,
+                                pendingConsumed: 0,
+                                lastSyncedAt: new Date().toISOString()
+                            });
+                            if (!saveOffline?.success) {
+                                appendAuditLog({
+                                    code: 'offline-entitlement-save-failed',
+                                    message: '온라인 로그인 후 오프라인 권한 저장 실패',
+                                    detail: saveOffline?.error || saveOffline?.code || ''
+                                });
+                            }
+                            if (syncedOfflineUseCount > 0) {
+                                await CustomUI.alert(`오프라인 사용 ${syncedOfflineUseCount}회가 서버 잔여 횟수에 반영되었습니다.`);
+                            }
+                        }
+                    }
+                } catch (offlineSaveError) {
+                    appendAuditLog({
+                        code: 'offline-entitlement-save-exception',
+                        message: '온라인 로그인 후 오프라인 권한 저장 예외',
+                        detail: offlineSaveError?.message || String(offlineSaveError || '')
+                    });
+                }
 
                 // 로그인 직후 '검사 생성' 화면의 헤더(업체명/남은횟수)가 갱신되지 않는 버그 방지:
                 // - create-scan-screen(view.html)에 기본값이 박혀있어도, 여기서 즉시 State 기반으로 바인딩
                 ViewManager.showView('logged-in-view');
                 ViewManager.showScreen(loggedInView, 'create-scan-screen');
                 updateAgencyDisplay();
+                ctx.helpers?.updateReportButtonForNetwork?.();
 
                 if (isAdmin) {
                     document.body.classList.add('is-admin');
@@ -149,6 +287,66 @@ export function initAuthSettings(ctx) {
                 if (error.message === "LOCKED_ACCOUNT") {
                     errorMsg.textContent = "🚫 관리자에 의해 이용이 정지된 계정입니다. \n(문의: 031-778-8810)";
                     await authService.logout();
+                    return;
+                }
+
+                if (!isCredentialFailure(error)) {
+                    let offlineFailureCode = null;
+                    try {
+                        const offline = await window.electronAPI.loadOfflineEntitlement({
+                            loginId: inputId,
+                            password
+                        });
+
+                        if (offline?.success && offline.entitlement) {
+                            const ent = offline.entitlement;
+                            authService.setCurrentUser?.({ uid: ent.uid, email: ent.email });
+
+                            State.isLoggedIn = true;
+                            State.isOfflineMode = true;
+                            State.userRole = String(ent.role || 'user').trim().toLowerCase();
+                            State.androidTargetMinutes = ent.androidTargetMinutes || 0;
+                            State.iosProgressMode = ent.iosProgressMode || 'real';
+                            State.agencyName = ent.agencyName || '업체명 없음';
+                            State.quota = Number(ent.quota || 0);
+
+                            ViewManager.showView('logged-in-view');
+                            ViewManager.showScreen(loggedInView, 'create-scan-screen');
+                            updateAgencyDisplay();
+                            ctx.helpers?.updateReportButtonForNetwork?.();
+
+                            document.body.classList.toggle('is-admin', isAdminRole(State.userRole));
+                            document.getElementById('nav-create').classList.add('active');
+                            errorMsg.textContent = "";
+
+                            appendAuditLog({
+                                code: 'offline-login-success',
+                                message: '온라인 로그인 실패 후 로컬 오프라인 권한으로 로그인',
+                                detail: error?.message || error?.code || ''
+                            });
+
+                            await CustomUI.alert("오프라인 모드로 로그인했습니다.\n검사 결과는 로컬 저장 후 관리자에게 전송해주세요.");
+                            return;
+                        }
+
+                        offlineFailureCode = offline?.code || offline?.error || null;
+                        appendAuditLog({
+                            code: 'offline-login-failed',
+                            message: '온라인 로그인 실패 후 로컬 오프라인 권한 로그인 실패',
+                            detail: offline?.code || offline?.error || error?.message || ''
+                        });
+                    } catch (offlineError) {
+                        offlineFailureCode = offlineError?.message || 'OFFLINE_LOGIN_EXCEPTION';
+                        appendAuditLog({
+                            code: 'offline-login-exception',
+                            message: '오프라인 로그인 처리 예외',
+                            detail: offlineError?.message || String(offlineError || '')
+                        });
+                    }
+
+                    const baseOnlineReason = error?.message || error?.code || '온라인 로그인 실패';
+                    const offlineMessage = getOfflineLoginFailureMessage(offlineFailureCode);
+                    errorMsg.textContent = `${offlineMessage}\n\n온라인 로그인 오류: ${baseOnlineReason}`;
                     return;
                 }
 
@@ -183,6 +381,8 @@ export function initAuthSettings(ctx) {
                     State.iosProgressMode = 'real';
                     State.agencyName = 'BD SCANNER';
                     State.quota = -1;
+                    State.isOfflineMode = false;
+                    updateOfflineBadge();
 
                     ViewManager.showView('logged-out-view');
                     ViewManager.showScreen(loggedOutView, 'login-screen');

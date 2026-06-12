@@ -37,6 +37,7 @@ const IPC = {
         CHECK_CONNECTION: 'check-ios-connection',
         RUN_SCAN: 'run-ios-scan',
         DELETE_BACKUP: 'delete-ios-backup',
+        FINALIZE_BACKUP_SESSION: 'finalize-ios-backup-session',
         EXPORT_REPORT_PDF: 'export-ios-report-pdf',
         PROGRESS: 'ios-scan-progress'
     },
@@ -46,7 +47,13 @@ const IPC = {
         CHECK_FOR_UPDATE: 'checkForUpdate',
         SAVE_LOGIN_INFO: 'saveLoginInfo',
         GET_LOGIN_INFO: 'getLogininfo',
-        READ_TEXT_FILE: 'read-text-file'
+        READ_TEXT_FILE: 'read-text-file',
+        APPEND_AUDIT_LOG: 'append-audit-log',
+        GET_OFFLINE_PC_ID: 'get-offline-pc-id',
+        SAVE_OFFLINE_ENTITLEMENT: 'save-offline-entitlement',
+        LOAD_OFFLINE_ENTITLEMENT: 'load-offline-entitlement',
+        CONSUME_OFFLINE_QUOTA: 'consume-offline-quota',
+        CLEAR_OFFLINE_ENTITLEMENT: 'clear-offline-entitlement'
     },
     FIRESTORE: {
         CALL: 'firestore-call'
@@ -66,6 +73,12 @@ const bdScanner = {
         saveScanResult: (data) => ipcRenderer.invoke(IPC.APP.SAVE_SCAN_RESULT, data),
         saveLoginInfo: (data) => ipcRenderer.invoke(IPC.APP.SAVE_LOGIN_INFO, data),
         getLoginInfo: () => ipcRenderer.invoke(IPC.APP.GET_LOGIN_INFO),
+        appendAuditLog: (payload) => ipcRenderer.invoke(IPC.APP.APPEND_AUDIT_LOG, payload),
+        getOfflinePcId: () => ipcRenderer.invoke(IPC.APP.GET_OFFLINE_PC_ID),
+        saveOfflineEntitlement: (payload) => ipcRenderer.invoke(IPC.APP.SAVE_OFFLINE_ENTITLEMENT, payload),
+        loadOfflineEntitlement: (payload) => ipcRenderer.invoke(IPC.APP.LOAD_OFFLINE_ENTITLEMENT, payload),
+        consumeOfflineQuota: (payload) => ipcRenderer.invoke(IPC.APP.CONSUME_OFFLINE_QUOTA, payload),
+        clearOfflineEntitlement: () => ipcRenderer.invoke(IPC.APP.CLEAR_OFFLINE_ENTITLEMENT),
         // Read bundled HTML partials reliably (avoids fetch(file://) issues)
         readTextFile: (relativePath) => ipcRenderer.invoke(IPC.APP.READ_TEXT_FILE, { relativePath }),
         onUpdateStart: (callback) => ipcRenderer.on(IPC.EVENTS.UPDATE_START, (event, version) => callback(version)),
@@ -99,6 +112,7 @@ const bdScanner = {
         checkConnection: () => ipcRenderer.invoke(IPC.IOS.CHECK_CONNECTION),
         runScan: (udid, options = {}) => ipcRenderer.invoke(IPC.IOS.RUN_SCAN, udid, options),
         deleteBackup: (udid) => ipcRenderer.invoke(IPC.IOS.DELETE_BACKUP, udid),
+        finalizeBackupSession: (udid, payload = {}) => ipcRenderer.invoke(IPC.IOS.FINALIZE_BACKUP_SESSION, udid, payload),
         exportReportPdf: (payload = {}) => ipcRenderer.invoke(IPC.IOS.EXPORT_REPORT_PDF, payload),
         onScanProgress: (callback) => {
             const handler = (_event, payload) => {
@@ -124,6 +138,7 @@ const electronAPI = {
     checkIosConnection: bdScanner.ios.checkConnection,
     runIosScan: bdScanner.ios.runScan,
     deleteIosBackup: bdScanner.ios.deleteBackup,
+    finalizeIosBackupSession: bdScanner.ios.finalizeBackupSession,
     exportIosReportPdf: bdScanner.ios.exportReportPdf,
     onIosScanProgress: bdScanner.ios.onScanProgress,
     deleteApkFile: bdScanner.android.deleteApkFile,
@@ -131,6 +146,12 @@ const electronAPI = {
     checkForUpdate: bdScanner.app.checkForUpdate,
     saveLoginInfo: bdScanner.app.saveLoginInfo,
     getLoginInfo: bdScanner.app.getLoginInfo,
+    appendAuditLog: bdScanner.app.appendAuditLog,
+    getOfflinePcId: bdScanner.app.getOfflinePcId,
+    saveOfflineEntitlement: bdScanner.app.saveOfflineEntitlement,
+    loadOfflineEntitlement: bdScanner.app.loadOfflineEntitlement,
+    consumeOfflineQuota: bdScanner.app.consumeOfflineQuota,
+    clearOfflineEntitlement: bdScanner.app.clearOfflineEntitlement,
     onUpdateStart: bdScanner.app.onUpdateStart,
     onUpdateProgress: bdScanner.app.onUpdateProgress,
     onUpdateError: bdScanner.app.onUpdateError,

@@ -349,6 +349,8 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
             const progressPolicy = normalizeIosProgressPolicy(options.progressPolicy);
             let backupElapsedSec = null;
             let scanStartAt = null;
+            let reusedExistingBackup = false;
+            let reusedBackupQuotaExempt = false;
 
             try {
                 const pairing = await validatePairing(udid);
@@ -373,6 +375,7 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
 
                 const hasManifest = fs.existsSync(manifestDb);
                 const metaSaysComplete = !!(meta && meta.complete === true);
+                const metaSaysRecoveryExempt = !!(meta && meta.recoveryExempt === true && meta.quotaCharged !== true);
 
                 safeEmit(onProgress, {
                     step: 1,
@@ -384,6 +387,8 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                 });
 
                 if (isBackupComplete && hasManifest && metaSaysComplete) {
+                    reusedExistingBackup = true;
+                    reusedBackupQuotaExempt = metaSaysRecoveryExempt;
                     safeEmit(onProgress, {
                         step: 1,
                         totalSteps: 2,
@@ -404,14 +409,20 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                                 complete: true,
                                 totalBytes: finalBytes,
                                 totalFiles: finalFiles,
-                                reconstructedAt: Date.now()
+                                reconstructedAt: Date.now(),
+                                recoveryExempt: false,
+                                quotaCharged: false
                             }, null, 2));
 
                             meta = {
                                 complete: true,
                                 totalBytes: finalBytes,
-                                totalFiles: finalFiles
+                                totalFiles: finalFiles,
+                                recoveryExempt: false,
+                                quotaCharged: false
                             };
+                            reusedExistingBackup = true;
+                            reusedBackupQuotaExempt = false;
 
                             safeEmit(onProgress, {
                                 step: 1,
@@ -436,6 +447,8 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                 }
 
                 if (!isBackupComplete) {
+                    reusedExistingBackup = false;
+                    reusedBackupQuotaExempt = false;
                     console.log('[iOS] 신규 검사를 위해 백업을 시작합니다...');
 
                     safeEmit(onProgress, {
@@ -1126,7 +1139,9 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                         complete: true,
                         totalBytes: stat.bytes,
                         totalFiles: stat.files,
-                        completedAt: Date.now()
+                        completedAt: Date.now(),
+                        recoveryExempt: reusedExistingBackup ? !!(meta && meta.recoveryExempt === true) : true,
+                        quotaCharged: reusedExistingBackup ? !!(meta && meta.quotaCharged === true) : false
                     }, null, 2));
                 } catch (_e) { }
 
@@ -1348,6 +1363,12 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
                 });
 
                 const results = service.parseMvtResults(MVT_RESULT, deviceInfo);
+                results.meta = results.meta || {};
+                results.meta.iosBackupReused = reusedExistingBackup;
+                results.meta.quotaChargeable = !(reusedExistingBackup && reusedBackupQuotaExempt);
+                results.meta.quotaChargeReason = reusedExistingBackup
+                    ? (reusedBackupQuotaExempt ? 'recovered-after-unexpected-exit' : 'reused-ios-backup-chargeable')
+                    : 'new-ios-backup';
                 console.log('[iOS] 전체 프로세스 완료. 결과 화면으로 넘어갑니다.');
                 return results;
             } catch (err) {
@@ -1389,6 +1410,34 @@ function createIosService({ fs, path, os, log, CONFIG, Utils }) {
             } catch (err) {
                 console.error('[Security] 삭제 오류:', err.message);
                 return { success: false, deleted: false, error: err.message };
+            }
+        },
+
+        async finalizeBackupSession(udid, { quotaCharged = false, reason = 'renderer-finalized' } = {}) {
+            if (!udid) return { success: false, error: 'No UDID provided' };
+            try {
+                const specificPath = path.join(CONFIG.PATHS.TEMP_BACKUP, udid);
+                const metaPath = path.join(specificPath, 'bd_backup_meta.json');
+                if (!fs.existsSync(metaPath)) {
+                    return { success: true, skipped: true };
+                }
+
+                let meta = {};
+                try {
+                    meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) || {};
+                } catch (_e) {
+                    meta = {};
+                }
+
+                meta.recoveryExempt = false;
+                meta.quotaCharged = !!quotaCharged;
+                meta.finalizedAt = Date.now();
+                meta.finalizedReason = String(reason || 'renderer-finalized').slice(0, 120);
+                fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+
+                return { success: true };
+            } catch (e) {
+                return { success: false, error: e.message };
             }
         },
 

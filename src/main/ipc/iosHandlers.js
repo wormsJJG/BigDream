@@ -36,6 +36,10 @@ function registerIosHandlers({ ipcMain, CONFIG, MockData, iosService, app, Brows
     return await iosService.deleteBackup(udid);
   });
 
+  ipcMain.handle('finalize-ios-backup-session', async (_event, udid, payload = {}) => {
+    return await iosService.finalizeBackupSession(udid, payload);
+  });
+
   ipcMain.handle('export-ios-report-pdf', async (event, { fileName } = {}) => {
     const mainWindow = BrowserWindow.fromWebContents(event.sender);
     if (!mainWindow) {

@@ -36,6 +36,7 @@ function start({ rootDir }) {
   const { createMainWindow } = require('./window/createMainWindow');
   const { initializeAutoUpdater } = require('./updater/initializeAutoUpdater');
   const { createLoginStorage } = require('./services/loginStorage');
+  const { createOfflineEntitlementStorage } = require('./services/offlineEntitlementStorage');
   const { createFirestoreService } = require('./services/firestoreService');
   const { createUpdateService } = require('./services/updateService');
   const { registerAuthHandlers } = require('./ipc/authHandlers');
@@ -91,7 +92,8 @@ function start({ rootDir }) {
           IOS_BACKUP: path.join(RESOURCE_DIR, 'ios-tools', os.platform() === 'win32' ? 'idevicebackup2.exe' : 'idevicebackup2'),
           TEMP_BACKUP: path.join(app.getPath('userData'), 'iphone_backups'),
           MVT_RESULT: path.join(app.getPath('userData'), 'mvt_results'),
-          LOGIN_CONFIG_PATH: path.join(app.getPath('userData'), 'login-info.json')
+          LOGIN_CONFIG_PATH: path.join(app.getPath('userData'), 'login-info.json'),
+          OFFLINE_ENTITLEMENT_PATH: path.join(app.getPath('userData'), 'offline-entitlement.json')
       }
   };
 
@@ -105,6 +107,15 @@ function start({ rootDir }) {
     configPath: CONFIG.PATHS.LOGIN_CONFIG_PATH,
     safeStorage,
     fs,
+  });
+
+  const offlineEntitlementStorage = createOfflineEntitlementStorage({
+    filePath: CONFIG.PATHS.OFFLINE_ENTITLEMENT_PATH,
+    safeStorage,
+    fs,
+    path,
+    os,
+    crypto,
   });
 
 const firestoreService = createFirestoreService();
@@ -425,6 +436,102 @@ const updateService = createUpdateService({ firestoreService });
       return info;
   }
 
+  function sanitizeAuditValue(value, depth = 0) {
+      if (depth > 4) return '[depth-limit]';
+      if (value === null || value === undefined) return value;
+      if (typeof value === 'string') return value.slice(0, 1000);
+      if (typeof value === 'number' || typeof value === 'boolean') return value;
+      if (Array.isArray(value)) return value.slice(0, 30).map(v => sanitizeAuditValue(v, depth + 1));
+      if (typeof value === 'object') {
+          const out = {};
+          for (const [key, val] of Object.entries(value).slice(0, 80)) {
+              if (/password|pw|token|secret|scanData|allApps|apps|apkFiles|suspiciousApps/i.test(key)) {
+                  out[key] = '[redacted]';
+              } else {
+                  out[key] = sanitizeAuditValue(val, depth + 1);
+              }
+          }
+          return out;
+      }
+      return String(value).slice(0, 1000);
+  }
+
+  function appendAuditLog(payload) {
+      const now = new Date();
+      const y = now.getFullYear();
+      const m = String(now.getMonth() + 1).padStart(2, '0');
+      const dirPath = path.join(app.getPath('userData'), 'offline_audit_logs');
+      fs.mkdirSync(dirPath, { recursive: true });
+
+      const filePath = path.join(dirPath, `audit-${y}-${m}.jsonl`);
+      const sanitizedPayload = sanitizeAuditValue(payload || {});
+      const entry = {
+          at: now.toISOString(),
+          appVersion: app.getVersion(),
+          platform: process.platform,
+          ...((sanitizedPayload && typeof sanitizedPayload === 'object' && !Array.isArray(sanitizedPayload))
+              ? sanitizedPayload
+              : { value: sanitizedPayload })
+      };
+
+      fs.appendFileSync(filePath, JSON.stringify(entry) + os.EOL, 'utf8');
+      return { success: true, filePath };
+  }
+
+  ipcMain.handle('append-audit-log', async (_event, payload) => {
+      try {
+          return appendAuditLog(payload);
+      } catch (e) {
+          console.error("감사 로그 저장 오류:", e);
+          return { success: false, error: e.message };
+      }
+  });
+
+  ipcMain.handle('get-offline-pc-id', async () => {
+      try {
+          return { success: true, pcId: offlineEntitlementStorage.getPcId() };
+      } catch (e) {
+          console.error("오프라인 PC 식별값 조회 오류:", e);
+          return { success: false, error: e.message };
+      }
+  });
+
+  ipcMain.handle('save-offline-entitlement', async (_event, payload) => {
+      try {
+          return offlineEntitlementStorage.save(payload);
+      } catch (e) {
+          console.error("오프라인 권한 저장 오류:", e);
+          return { success: false, code: e.message, error: e.message };
+      }
+  });
+
+  ipcMain.handle('load-offline-entitlement', async (_event, payload) => {
+      try {
+          return offlineEntitlementStorage.load(payload || {});
+      } catch (e) {
+          console.error("오프라인 권한 조회 오류:", e);
+          return { success: false, code: e.message, error: e.message };
+      }
+  });
+
+  ipcMain.handle('consume-offline-quota', async (_event, payload) => {
+      try {
+          return offlineEntitlementStorage.consume(payload || {});
+      } catch (e) {
+          console.error("오프라인 횟수 차감 오류:", e);
+          return { success: false, code: e.message, error: e.message };
+      }
+  });
+
+  ipcMain.handle('clear-offline-entitlement', async () => {
+      try {
+          return offlineEntitlementStorage.clear();
+      } catch (e) {
+          console.error("오프라인 권한 삭제 오류:", e);
+          return { success: false, code: e.message, error: e.message };
+      }
+  });
+
     ipcMain.handle('saveScanResult', async (event, data) => {
       // data: { deviceInfo: {...}, allApps: [...], ... } 전체 검사 결과 객체
       try {
@@ -433,7 +540,8 @@ const updateService = createUpdateService({ firestoreService });
           // 파일명 생성: BD_YYYYMMDD_MODEL.json
           const now = new Date();
           const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-          const modelName = data.deviceInfo.model ? data.deviceInfo.model.replace(/\s/g, '_') : 'UnknownDevice';
+          const reportScanData = data.scanData || data;
+          const modelName = reportScanData.deviceInfo?.model ? reportScanData.deviceInfo.model.replace(/\s/g, '_') : 'UnknownDevice';
           const defaultPath = path.join(os.homedir(), `BD_${dateStr}_${modelName}.json`);
 
           const result = await dialog.showSaveDialog({
@@ -449,8 +557,14 @@ const updateService = createUpdateService({ firestoreService });
           const filePath = result.filePath;
 
           try {
-              data.meta = data.meta || {};
-              data.meta.savedAt = new Date().toISOString();
+              data.savedAt = data.savedAt || new Date().toISOString();
+              if (data.scanData) {
+                  data.scanData.meta = data.scanData.meta || {};
+                  data.scanData.meta.savedAt = data.savedAt;
+              } else {
+                  data.meta = data.meta || {};
+                  data.meta.savedAt = data.savedAt;
+              }
           } catch (_e) { }
 
           const jsonContent = JSON.stringify(data, null, 2);
@@ -480,7 +594,8 @@ const updateService = createUpdateService({ firestoreService });
 
           const filePath = result.filePaths[0];
           const jsonContent = fs.readFileSync(filePath, 'utf-8');
-          const scanData = JSON.parse(jsonContent);
+          const fileData = JSON.parse(jsonContent);
+          const scanData = fileData && fileData.scanData ? fileData.scanData : fileData;
 
           // 💡 [핵심] 저장된 OS 모드 파악 (UI 렌더링에 필요)
           // - 기존 데이터는 deviceInfo.os 값이 'ANDROID', 'iOS', 'iOS 17.2' 처럼 다양한 형태로 저장될 수 있음
@@ -499,7 +614,7 @@ const updateService = createUpdateService({ firestoreService });
               savedAt: stat.mtimeMs
           };
 
-          return { success: true, data: scanData, osMode: normalizedOsMode, fileMeta };
+          return { success: true, data: scanData, osMode: normalizedOsMode, fileMeta, reportPackage: fileData && fileData.scanData ? fileData : null };
 
       } catch (e) {
           console.error("로컬 파일 열기 오류:", e);

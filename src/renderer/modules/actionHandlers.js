@@ -370,6 +370,72 @@ export function initActionHandlers(ctx) {
         return name.charAt(0).toUpperCase() + name.slice(1);
     }
 
+    function cloneScanDataForStorage(data) {
+        const seen = new WeakSet();
+        return JSON.parse(JSON.stringify(data || {}, (key, value) => {
+            if (key.startsWith('__bd_')) return undefined;
+            if (typeof value === 'function') return undefined;
+            if (value && typeof Node !== 'undefined' && value instanceof Node) return undefined;
+            if (value && typeof value === 'object') {
+                if (seen.has(value)) return undefined;
+                seen.add(value);
+            }
+            return value;
+        }));
+    }
+
+    async function buildReportPackage({ message = '특이사항 없음' } = {}) {
+        const user = (services?.auth?.getCurrentUser && services.auth.getCurrentUser()) || globalThis.auth?.currentUser || null;
+        const scanData = State.lastScanData || {};
+        const storableScanData = cloneScanDataForStorage(scanData);
+
+        let currentCompanyName = State.agencyName || "알 수 없는 업체";
+        let currentAgencyEmail = user?.email || "-";
+
+        if (user && user.uid) {
+            try {
+                const uSnap = await getDoc(doc(null, "users", user.uid));
+                if (uSnap.exists()) {
+                    const userData = uSnap.data() || {};
+                    currentCompanyName = userData.companyName || user.email || currentCompanyName;
+                    currentAgencyEmail = userData.email || user.email || currentAgencyEmail;
+                }
+            } catch (e) {
+                console.error("업체명 조회 실패:", e);
+            }
+        }
+
+        const clientName = document.getElementById('client-name')?.value || "익명";
+        const clientDob = document.getElementById('client-dob')?.value || "0000-00-00";
+        const clientPhone = document.getElementById('client-phone')?.value || "000-0000-0000";
+
+        const detectedApps = Array.isArray(scanData.suspiciousApps) ? cloneScanDataForStorage(scanData.suspiciousApps) : [];
+        const deviceInfo = {
+            model: scanData.deviceInfo?.model || '-',
+            serial: scanData.deviceInfo?.serial || '-',
+            os: State.currentDeviceMode || scanData.deviceInfo?.os || '-'
+        };
+
+        return {
+            format: 'BD_REPORT_V1',
+            reportCreatedAt: new Date().toISOString(),
+            offlineMode: Boolean(State.isOfflineMode),
+            agencyId: user?.uid || 'anonymous_agent',
+            agencyName: currentCompanyName,
+            agencyEmail: currentAgencyEmail,
+            clientInfo: {
+                name: clientName,
+                dob: clientDob,
+                phone: clientPhone
+            },
+            deviceInfo,
+            suspiciousApps: detectedApps,
+            threatCount: detectedApps.length,
+            message,
+            scanData: storableScanData
+        };
+    }
+
     const saveResultsBtn = document.getElementById('save-results-btn');
     if (saveResultsBtn) {
         saveResultsBtn.addEventListener('click', async () => {
@@ -383,19 +449,35 @@ export function initActionHandlers(ctx) {
 
             try {
 
-                const pureData = JSON.parse(JSON.stringify(State.lastScanData));
-                const result = await window.electronAPI.saveScanResult(pureData);
+                const reportPackage = await buildReportPackage();
+                const result = await window.electronAPI.saveScanResult(reportPackage);
 
                 if (result.success) {
 
                     await CustomUI.alert(result.message);
                 } else {
 
+                    try {
+                        window.electronAPI?.appendAuditLog?.({
+                            type: 'local-save-error',
+                            code: 'save-scan-result-failed',
+                            message: '검사 결과 로컬 저장 실패',
+                            detail: result.error || result.message || ''
+                        });
+                    } catch (_e) { }
                     await CustomUI.alert(`저장 실패: ${result.error || result.message}`);
                 }
             } catch (error) {
 
                 console.error("Serialization Error:", error);
+                try {
+                    window.electronAPI?.appendAuditLog?.({
+                        type: 'local-save-error',
+                        code: 'save-scan-result-serialization-failed',
+                        message: '검사 결과 저장 데이터 직렬화 실패',
+                        detail: error?.message || String(error || '')
+                    });
+                } catch (_e) { }
                 await CustomUI.alert(`로컬 저장 오류: 데이터 형식이 올바르지 않습니다.`);
             } finally {
 
@@ -1148,6 +1230,26 @@ export function initActionHandlers(ctx) {
 
 
         // [탭 1] 신규 업체 등록
+        getCreateUserErrorMessage(error, inputId) {
+            const raw = String(error?.message || error?.code || error || '');
+            if (raw.includes('auth/email-already-in-use')) {
+                return `이미 사용 중인 업체 아이디입니다.\n다른 아이디를 입력해주세요.\n\n입력한 아이디: ${inputId}`;
+            }
+            if (raw.includes('auth/weak-password')) {
+                return '비밀번호가 너무 약합니다. 6자리 이상으로 입력해주세요.';
+            }
+            if (raw.includes('auth/invalid-email')) {
+                return '업체 아이디 형식이 올바르지 않습니다. 영문/숫자 조합으로 다시 입력해주세요.';
+            }
+            if (raw.includes('auth/network-request-failed')) {
+                return '네트워크 연결 문제로 계정을 생성하지 못했습니다. 인터넷 연결을 확인해주세요.';
+            }
+            if (raw.includes('permission-denied') || raw.includes('Missing or insufficient permissions')) {
+                return '계정은 생성됐지만 업체 정보 저장 권한이 없습니다. 관리자 계정 권한을 확인해주세요.';
+            }
+            return `계정 생성 중 오류가 발생했습니다.\n${raw}`;
+        },
+
         async createUser(e) {
             e.preventDefault();
 
@@ -1239,7 +1341,7 @@ export function initActionHandlers(ctx) {
                 this.loadUsers();
             } catch (error) {
                 console.error(error);
-                await CustomUI.alert("생성 실패: " + (error?.message || error));
+                await CustomUI.alert("생성 실패: " + this.getCreateUserErrorMessage(error, inputId));
             }
         },
 
@@ -1395,6 +1497,7 @@ export function initActionHandlers(ctx) {
                         ? `<button class="admin-btn btn-unlock" onclick="window.toggleLock('${uid}', false)">🔓 차단 해제</button>`
                         : `<button class="admin-btn btn-lock" onclick="window.toggleLock('${uid}', true)">🚫 접속 차단(잠금)</button>`
                     }
+                        <button class="admin-btn btn-quota" onclick="window.resetOfflinePc('${uid}')">💻 오프라인 PC 초기화</button>
                         <button class="admin-btn btn-delete" style="float:right;" onclick="window.deleteUser('${uid}', '${userData.companyName}')">⚠️ 업체 영구 삭제</button>
                     </div>
     
@@ -2363,6 +2466,29 @@ export function initActionHandlers(ctx) {
         } catch (e) { await CustomUI.alert("처리 실패: " + e.message); }
     };
 
+    window.resetOfflinePc = async (uid) => {
+        if (!uid) return;
+        const ok = await CustomUI.confirm(
+            "이 업체의 오프라인 등록 PC를 초기화하시겠습니까?\n\n초기화 후 새 PC에서 온라인 로그인하면 그 PC가 오프라인 사용 PC로 다시 등록됩니다."
+        );
+        if (!ok) return;
+
+        try {
+            await updateDoc(doc(null, "users", uid), {
+                offlinePcId: null,
+                offlineDeviceId: null,
+                offlinePcRegisteredAt: null,
+                offlinePcResetAt: serverTimestamp()
+            });
+
+            await CustomUI.alert("오프라인 등록 PC가 초기화되었습니다.\n새 PC에서 온라인 로그인하면 다시 등록됩니다.");
+            if (AdminManager.currentUserUid === uid) AdminManager.viewUserDetail(uid);
+            else AdminManager.loadUsers();
+        } catch (e) {
+            await CustomUI.alert("오프라인 PC 초기화 실패: " + (e?.message || e));
+        }
+    };
+
     window.changeQuota = async (uid, currentQuota) => {
         console.log(`횟수 변경 클릭됨: ${uid}, 현재: ${currentQuota}`);
 
@@ -2547,7 +2673,25 @@ ${safeCurrentQuota}회 -> ${newQuota}회
     // =========================================================
     const reportResultsBtn = document.getElementById('report-results-btn');
     if (reportResultsBtn) {
+        const updateReportButtonForNetwork = () => {
+            const offline = Boolean(State.isOfflineMode) || (typeof navigator !== 'undefined' && navigator.onLine === false);
+            reportResultsBtn.classList.toggle('hidden', offline);
+            reportResultsBtn.style.display = offline ? 'none' : '';
+            reportResultsBtn.disabled = offline;
+            reportResultsBtn.title = offline ? '오프라인 상태에서는 결과 전송을 사용할 수 없습니다. 로컬 저장으로 파일을 전달해주세요.' : '';
+        };
+
+        updateReportButtonForNetwork();
+        ctx.helpers = ctx.helpers || {};
+        ctx.helpers.updateReportButtonForNetwork = updateReportButtonForNetwork;
+        window.addEventListener('online', updateReportButtonForNetwork);
+        window.addEventListener('offline', updateReportButtonForNetwork);
+
         reportResultsBtn.addEventListener('click', async () => {
+            if (Boolean(State.isOfflineMode) || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+                await CustomUI.alert("오프라인 상태에서는 결과 전송을 사용할 수 없습니다.\n[로컬 저장]으로 결과 파일을 저장한 뒤 관리자에게 전달해주세요.");
+                return;
+            }
 
             // 1. 데이터 유효성 검사
             if (!State.lastScanData) {
@@ -2564,62 +2708,17 @@ ${safeCurrentQuota}회 -> ${newQuota}회
             reportResultsBtn.textContent = "전송 중...";
 
             try {
-                // 3. 데이터 수집
-                // Auth는 renderer SDK/프록시 환경에 따라 currentUser가 없을 수 있으므로
-                // 서비스가 제공하는 현재 사용자 정보를 우선 사용
-                const user = (services?.auth?.getCurrentUser && services.auth.getCurrentUser()) || auth?.currentUser || null;
-                const scanData = State.lastScanData;
-
-                // ★★★ [추가] 업체명 가져오기 (DB에서 조회) ★★★
-                let currentCompanyName = "알 수 없는 업체";
-                let currentAgencyEmail = "-";
-
-                if (user && user.uid) {
-                    currentAgencyEmail = user.email;
-                    try {
-                        const uSnap = await getDoc(doc(null, "users", user.uid));
-                        if (uSnap.exists()) {
-                            currentCompanyName = uSnap.data().companyName || user.email;
-                        }
-                    } catch (e) {
-                        console.error("업체명 조회 실패:", e);
-                    }
-                }
-
-                // (1) 고객 정보 (입력폼에서 가져옴)
-                // 익명일 경우 값 처리는 client-info-form 로직을 따름
-                const clientName = document.getElementById('client-name').value || "익명";
-                const clientDob = document.getElementById('client-dob').value || "0000-00-00";
-                const clientPhone = document.getElementById('client-phone').value || "000-0000-0000";
-
-                // 발견앱 목록
-                const detectedApps = scanData.suspiciousApps
-
-                // (2) 기기 정보
-                const deviceInfo = {
-                    model: scanData.deviceInfo.model,
-                    serial: scanData.deviceInfo.serial,
-                    os: State.currentDeviceMode // 'android' or 'ios'
-                };
+                const reportPackage = await buildReportPackage({ message });
 
                 // 4. Firestore 전송
+                const {
+                    scanData: _scanDataForLocalOnly,
+                    reportCreatedAt,
+                    format,
+                    ...onlineReportPayload
+                } = reportPackage;
                 await addDoc(collection(null, "reported_logs"), {
-                    agencyId: user?.uid || 'anonymous_agent', // 보낸 업체 ID
-                    agencyName: currentCompanyName,
-                    agencyEmail: user?.email || '-',          // 보낸 업체 이메일
-
-                    // --- 요청하신 핵심 데이터 ---
-                    clientInfo: {
-                        name: clientName,
-                        dob: clientDob,
-                        phone: clientPhone
-                    },
-                    deviceInfo: deviceInfo,
-                    suspiciousApps: detectedApps,
-
-                    // --- 관리용 메타 데이터 ---
-                    threatCount: detectedApps.length,
-                    message: message, // 아까 입력받은 메모
+                    ...onlineReportPayload,
                     reportedAt: serverTimestamp() // 서버 시간
                 });
 
@@ -2627,7 +2726,17 @@ ${safeCurrentQuota}회 -> ${newQuota}회
 
             } catch (error) {
                 console.error("전송 실패:", error);
-                await CustomUI.alert("전송 실패: " + error.message);
+                try {
+                    window.electronAPI?.appendAuditLog?.({
+                        type: 'report-send-error',
+                        code: 'reported-log-send-failed',
+                        message: '결과 서버 전송 실패',
+                        detail: error?.message || String(error || '')
+                    });
+                } catch (_e) { }
+                await CustomUI.alert(
+                    "서버 전송에 실패했습니다.\n\n오프라인이거나 네트워크가 불안정한 경우에는 [로컬 저장]으로 결과 파일을 저장한 뒤 관리자에게 전달해주세요.\n오류: " + (error?.message || String(error || '전송 실패'))
+                );
             } finally {
                 reportResultsBtn.disabled = false;
                 reportResultsBtn.textContent = "📡 서버 전송";

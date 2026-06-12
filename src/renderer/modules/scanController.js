@@ -508,6 +508,35 @@ export function initScanController(ctx) {
     const firestore = services.firestore;
     const { doc, getDoc, updateDoc, collection, addDoc, serverTimestamp, increment } = firestore;
 
+    function appendAuditLog(payload) {
+        try {
+            if (window.electronAPI?.appendAuditLog) {
+                window.electronAPI.appendAuditLog({
+                    deviceMode: State.currentDeviceMode || null,
+                    userRole: State.userRole || null,
+                    quota: typeof State.quota === 'number' ? State.quota : null,
+                    ...payload
+                }).catch((e) => console.warn('[Audit] 로그 저장 실패:', e?.message || e));
+            }
+        } catch (_e) { }
+    }
+
+    function recordScanWarning(code, message, error = null) {
+        State.__bd_scanWarnings = Array.isArray(State.__bd_scanWarnings) ? State.__bd_scanWarnings : [];
+        State.__bd_scanWarnings.push({
+            code,
+            message,
+            detail: error?.message || (error ? String(error) : null),
+            at: new Date().toISOString()
+        });
+        appendAuditLog({
+            type: 'scan-warning',
+            code,
+            message,
+            detail: error?.message || (error ? String(error) : null)
+        });
+    }
+
     // [6] 검사 실행 (SCAN CONTROLLER)
     // =========================================================
 
@@ -519,6 +548,7 @@ export function initScanController(ctx) {
             // 버튼을 즉시 비활성화하여 중복 클릭 방지
             realStartScanBtn.disabled = true;
             realStartScanBtn.textContent = '검사 진행 중...';
+            State.__bd_scanWarnings = [];
 
             const hasQuota = await ScanController.checkQuota();
 
@@ -532,30 +562,10 @@ export function initScanController(ctx) {
                 return; // ★ 절대 넘어가지 않음
             }
 
-            //횟수 차감 및 UI 업데이트 로직
-            try {
-                // 1. Firebase에서 Quota 차감 요청 (increment(-1) 사용)
-                const user = authService.getCurrentUser?.();
-                if (user) {
-                    await updateDoc(doc(null, "users", user.uid), {
-                        quota: increment(-1) // 1회 차감
-                    });
-
-                    // 2. 로컬 상태와 UI 즉시 업데이트
-                    State.quota -= 1;
-                    if (ctx.helpers && typeof ctx.helpers.updateAgencyDisplay === 'function') {
-                        ctx.helpers.updateAgencyDisplay();
-                    }
-                }
-
-            } catch (quotaError) {
-                console.error("❌ Quota 차감 중 오류 발생:", quotaError);
-                CustomUI.alert('검사 횟수 차감에 실패했습니다. (서버 오류)');
-                // 횟수 차감 실패 시, 검사 진행을 막고 버튼 복구
-                realStartScanBtn.disabled = false;
-                realStartScanBtn.textContent = '검사 시작하기';
-                return;
-            }
+            recordScanWarning(
+                State.isOfflineMode ? 'offline-quota-deferred' : 'online-quota-deferred',
+                '검사 결과가 정상 생성된 뒤 검사 횟수를 차감합니다.'
+            );
 
             // [Patch] Capture 대상자 정보(검사 정보) for local save/open-scan
             try {
@@ -578,13 +588,11 @@ export function initScanController(ctx) {
 
             const isLogged = await ScanController.startLogTransaction(State.currentDeviceMode);
 
-            if (!isLogged) {
-
-                CustomUI.alert('서버 통신 오류로 검사를 시작할 수 없습니다. 네트워크를 연결해주세요.');
-                // 로그 기록 실패 시 버튼 상태 복구
-                realStartScanBtn.disabled = false;
-                realStartScanBtn.textContent = '검사 시작하기';
-                return;
+            if (!State.isOfflineMode && !isLogged) {
+                recordScanWarning(
+                    'scan-log-start-failed',
+                    '서버 검사 시작 로그를 남기지 못했지만, 기기 검사는 계속 진행했습니다.'
+                );
             }
 
             ((ctx.services && ctx.services.deviceManager) ? ctx.services.deviceManager.stopPolling() : undefined);
@@ -1051,6 +1059,7 @@ export function initScanController(ctx) {
 
         async startLogTransaction(deviceMode) {
             const user = authService.getCurrentUser?.();
+            if (State.isOfflineMode) return false;
             if (!user) return false;
 
             try {
@@ -1116,6 +1125,20 @@ export function initScanController(ctx) {
             // 관리자면 무사통과
             if (State.userRole === 'admin') return true;
 
+            if (State.isOfflineMode) {
+                const localQuota = Number(State.quota || 0);
+                if (localQuota <= 0) {
+                    await CustomUI.alert("🚫 오프라인 잔여 검사 횟수가 부족합니다.\n온라인 상태에서 관리자에게 충전을 요청해주세요.");
+                    appendAuditLog({
+                        type: 'scan-blocked',
+                        code: 'offline-no-quota',
+                        message: '오프라인 잔여 횟수 부족으로 검사 시작 차단'
+                    });
+                    return false;
+                }
+                return true;
+            }
+
             try {
                 const user = authService.getCurrentUser?.();
                 if (!user) return false;
@@ -1133,7 +1156,24 @@ export function initScanController(ctx) {
                 return true; // 횟수 충분함
             } catch (e) {
                 console.error("횟수 조회 실패:", e);
-                await CustomUI.alert("서버 통신 오류로 횟수를 확인할 수 없습니다.");
+
+                const localQuota = Number(State.quota || 0);
+                if (localQuota > 0) {
+                    recordScanWarning(
+                        'quota-check-failed',
+                        '서버에서 잔여 검사 횟수를 확인하지 못했지만, 현재 로그인 정보에 남아있는 횟수 기준으로 검사를 계속 진행했습니다.',
+                        e
+                    );
+                    return true;
+                }
+
+                await CustomUI.alert("서버 통신 오류로 잔여 검사 횟수를 확인할 수 없습니다.\n현재 PC에 사용 가능한 검사 횟수 정보도 없습니다.");
+                appendAuditLog({
+                    type: 'scan-blocked',
+                    code: 'quota-check-failed-no-local-quota',
+                    message: '서버 횟수 조회 실패 및 로컬 사용 가능 횟수 없음',
+                    detail: e?.message || String(e || '')
+                });
                 return false;
             }
         },
@@ -1572,6 +1612,7 @@ export function initScanController(ctx) {
             console.log("--- 검사 종료: 결과 대시보드 준비 ---");
 
             this.endLogTransaction('completed');
+            this.consumeQuotaAfterSuccess(data);
             // 진행바를 100%로 만들고 완료 문구 출력
             ViewManager.updateProgress(100, "분석 완료! 결과 리포트를 생성합니다.");
 
@@ -1631,6 +1672,9 @@ export function initScanController(ctx) {
                 // 익명(null)인 경우 저장하지 않고 '-'로 표시되게 함
                 if (ci.name) data.meta.clientName = ci.name;
                 if (ci.phone) data.meta.clientPhone = ci.phone;
+                if (Array.isArray(State.__bd_scanWarnings) && State.__bd_scanWarnings.length) {
+                    data.meta.serverWarnings = State.__bd_scanWarnings.slice();
+                }
             } catch (_e) { }
             State.lastScanData = data;
             window.lastScanData = data;
@@ -1663,11 +1707,135 @@ export function initScanController(ctx) {
 
             console.error(error);
             const message = normalizeUserErrorMessage(error);
+            appendAuditLog({
+                type: 'scan-error',
+                code: 'scan-failed',
+                message,
+                detail: error?.message || String(error || '')
+            });
             this.endLogTransaction('error', message);
             const statusText = document.getElementById('scan-status-text');
             const statusBar = document.getElementById('progress-bar');
             if (statusText) statusText.textContent = "오류: " + message;
             if (statusBar) statusBar.style.backgroundColor = '#d9534f';
+            this.finalizeIosBackupSessionAfterHandled(null, false, 'handled-error');
+        },
+
+        shouldChargeQuotaForScan(data) {
+            return data?.meta?.quotaChargeable !== false;
+        },
+
+        consumeQuotaAfterSuccess(data) {
+            if (State.userRole === 'admin') return;
+
+            if (!this.shouldChargeQuotaForScan(data)) {
+                appendAuditLog({
+                    type: 'quota',
+                    code: 'quota-not-charged',
+                    message: '검사 결과는 생성됐지만 횟수 차감 대상이 아니어서 차감하지 않음',
+                    reason: data?.meta?.quotaChargeReason || 'not-chargeable'
+                });
+                this.finalizeIosBackupSessionAfterHandled(data, false, data?.meta?.quotaChargeReason || 'not-chargeable');
+                return;
+            }
+
+            let consumePromise = null;
+            if (State.isOfflineMode) {
+                consumePromise = this.consumeOfflineQuotaAfterSuccess();
+            } else {
+                consumePromise = this.consumeOnlineQuotaAfterSuccess();
+            }
+
+            Promise.resolve(consumePromise)
+                .then(() => this.finalizeIosBackupSessionAfterHandled(data, true, 'quota-consumed'))
+                .catch(() => this.finalizeIosBackupSessionAfterHandled(data, false, 'quota-consume-failed'));
+        },
+
+        finalizeIosBackupSessionAfterHandled(data, quotaCharged, reason) {
+            if (State.currentDeviceMode !== 'ios') return;
+            const udid = State.currentUdid || data?.deviceInfo?.serial || null;
+            if (!udid || !window.electronAPI?.finalizeIosBackupSession) return;
+            window.electronAPI.finalizeIosBackupSession(udid, {
+                quotaCharged: !!quotaCharged,
+                reason
+            }).catch((e) => {
+                appendAuditLog({
+                    type: 'ios-backup-meta',
+                    code: 'finalize-ios-backup-session-failed',
+                    message: 'iOS 백업 세션 종료 메타 갱신 실패',
+                    detail: e?.message || String(e || '')
+                });
+            });
+        },
+
+        consumeOnlineQuotaAfterSuccess() {
+            const user = authService.getCurrentUser?.();
+            if (!user) return;
+
+            return updateDoc(doc(null, "users", user.uid), {
+                quota: increment(-1)
+            }).then(() => {
+                State.quota = Math.max(0, Number(State.quota || 0) - 1);
+                if (ctx.helpers && typeof ctx.helpers.updateAgencyDisplay === 'function') {
+                    ctx.helpers.updateAgencyDisplay();
+                }
+                appendAuditLog({
+                    type: 'quota',
+                    code: 'online-quota-consumed',
+                    message: '검사 완료 후 서버 횟수 차감',
+                    quotaAfter: State.quota
+                });
+            }).catch((quotaError) => {
+                appendAuditLog({
+                    type: 'quota-error',
+                    code: 'online-quota-consume-failed',
+                    message: '검사 완료 후 서버 횟수 차감 실패',
+                    detail: quotaError?.message || String(quotaError || '')
+                });
+                CustomUI.alert("검사는 완료되었지만 서버 검사 횟수 차감에 실패했습니다.\n네트워크 상태를 확인한 뒤 다시 로그인해주세요.");
+                throw quotaError;
+            });
+        },
+
+        consumeOfflineQuotaAfterSuccess() {
+            if (!State.isOfflineMode) return;
+
+            const user = authService.getCurrentUser?.();
+            return window.electronAPI?.consumeOfflineQuota?.({
+                uid: user?.uid || null,
+                reason: 'scan-completed'
+            }).then((res) => {
+                if (res?.success) {
+                    State.quota = Number(res.quota || 0);
+                    if (ctx.helpers && typeof ctx.helpers.updateAgencyDisplay === 'function') {
+                        ctx.helpers.updateAgencyDisplay();
+                    }
+                    appendAuditLog({
+                        type: 'quota',
+                        code: 'offline-quota-consumed',
+                        message: '오프라인 검사 완료 후 로컬 횟수 차감',
+                        quotaAfter: State.quota
+                    });
+                    return;
+                }
+
+                appendAuditLog({
+                    type: 'quota-error',
+                    code: 'offline-quota-consume-failed',
+                    message: '오프라인 검사 완료 후 로컬 횟수 차감 실패',
+                    detail: res?.code || res?.error || ''
+                });
+                CustomUI.alert("오프라인 검사 횟수 차감에 실패했습니다.\n프로그램을 재시작한 뒤 다시 로그인해주세요.");
+                throw new Error(res?.code || res?.error || 'OFFLINE_QUOTA_CONSUME_FAILED');
+            }).catch((e) => {
+                appendAuditLog({
+                    type: 'quota-error',
+                    code: 'offline-quota-consume-exception',
+                    message: '오프라인 검사 완료 후 로컬 횟수 차감 예외',
+                    detail: e?.message || String(e || '')
+                });
+                throw e;
+            });
         }
     };
 

@@ -36,6 +36,7 @@ module.exports = {
     RUN_SCAN: 'run-ios-scan',
     CHECK_BACKUP_STATUS: 'check-ios-backup-status',
     DELETE_BACKUP: 'delete-ios-backup',
+    FINALIZE_BACKUP_SESSION: 'finalize-ios-backup-session',
     EXPORT_REPORT_PDF: 'export-ios-report-pdf',
     PROGRESS: 'ios-scan-progress'
   },
@@ -46,7 +47,13 @@ module.exports = {
     CHECK_FOR_UPDATE: 'checkForUpdate',
     SAVE_LOGIN_INFO: 'saveLoginInfo',
     GET_LOGIN_INFO: 'getLogininfo',
-    READ_TEXT_FILE: 'read-text-file'
+    READ_TEXT_FILE: 'read-text-file',
+    APPEND_AUDIT_LOG: 'append-audit-log',
+    GET_OFFLINE_PC_ID: 'get-offline-pc-id',
+    SAVE_OFFLINE_ENTITLEMENT: 'save-offline-entitlement',
+    LOAD_OFFLINE_ENTITLEMENT: 'load-offline-entitlement',
+    CONSUME_OFFLINE_QUOTA: 'consume-offline-quota',
+    CLEAR_OFFLINE_ENTITLEMENT: 'clear-offline-entitlement'
   },
 
   FIRESTORE: {

@@ -290,6 +290,26 @@ const AdminManager = {
 
 
     // [탭 1] 신규 업체 등록
+    getCreateUserErrorMessage(error, inputId) {
+        const raw = String(error?.message || error?.code || error || '');
+        if (raw.includes('auth/email-already-in-use')) {
+            return `이미 사용 중인 업체 아이디입니다.\n다른 아이디를 입력해주세요.\n\n입력한 아이디: ${inputId}`;
+        }
+        if (raw.includes('auth/weak-password')) {
+            return '비밀번호가 너무 약합니다. 6자리 이상으로 입력해주세요.';
+        }
+        if (raw.includes('auth/invalid-email')) {
+            return '업체 아이디 형식이 올바르지 않습니다. 영문/숫자 조합으로 다시 입력해주세요.';
+        }
+        if (raw.includes('auth/network-request-failed')) {
+            return '네트워크 연결 문제로 계정을 생성하지 못했습니다. 인터넷 연결을 확인해주세요.';
+        }
+        if (raw.includes('permission-denied') || raw.includes('Missing or insufficient permissions')) {
+            return '계정은 생성됐지만 업체 정보 저장 권한이 없습니다. 관리자 계정 권한을 확인해주세요.';
+        }
+        return `계정 생성 중 오류가 발생했습니다.\n${raw}`;
+    },
+
     async createUser(e) {
         e.preventDefault();
 
@@ -372,7 +392,7 @@ ID: ${inputId}
             this.loadUsers();
         } catch (error) {
             console.error(error);
-            await CustomUI.alert("생성 실패: " + (error?.message || error));
+            await CustomUI.alert("생성 실패: " + this.getCreateUserErrorMessage(error, inputId));
         }
     },
 
@@ -528,6 +548,7 @@ ID: ${inputId}
                     ? `<button class="admin-btn btn-unlock" onclick="window.toggleLock('${uid}', false)">🔓 차단 해제</button>`
                     : `<button class="admin-btn btn-lock" onclick="window.toggleLock('${uid}', true)">🚫 접속 차단(잠금)</button>`
                 }
+                    <button class="admin-btn btn-quota" onclick="window.resetOfflinePc('${uid}')">💻 오프라인 PC 초기화</button>
                     <button class="admin-btn btn-delete" style="float:right;" onclick="window.deleteUser('${uid}', '${userData.companyName}')">⚠️ 업체 영구 삭제</button>
                 </div>
 
@@ -1280,6 +1301,29 @@ window.toggleLock = async (uid, shouldLock) => {
         if (AdminManager.currentUserUid === uid) AdminManager.viewUserDetail(uid);
         else AdminManager.loadUsers();
     } catch (e) { await CustomUI.alert("처리 실패: " + e.message); }
+};
+
+window.resetOfflinePc = async (uid) => {
+    if (!uid) return;
+    const ok = await CustomUI.confirm(
+        "이 업체의 오프라인 등록 PC를 초기화하시겠습니까?\n\n초기화 후 새 PC에서 온라인 로그인하면 그 PC가 오프라인 사용 PC로 다시 등록됩니다."
+    );
+    if (!ok) return;
+
+    try {
+        await updateDoc(doc(null, "users", uid), {
+            offlinePcId: null,
+            offlineDeviceId: null,
+            offlinePcRegisteredAt: null,
+            offlinePcResetAt: serverTimestamp()
+        });
+
+        await CustomUI.alert("오프라인 등록 PC가 초기화되었습니다.\n새 PC에서 온라인 로그인하면 다시 등록됩니다.");
+        if (AdminManager.currentUserUid === uid) AdminManager.viewUserDetail(uid);
+        else AdminManager.loadUsers();
+    } catch (e) {
+        await CustomUI.alert("오프라인 PC 초기화 실패: " + (e?.message || e));
+    }
 };
 
 window.changeQuota = async (uid, currentQuota) => {

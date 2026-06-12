@@ -95,6 +95,37 @@ body {
     padding: 20px;
 }
 
+.offline-status-badge {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid rgba(241, 196, 15, 0.35);
+    border-radius: 6px;
+    background: rgba(241, 196, 15, 0.12);
+    color: #f7dc6f;
+}
+
+.offline-status-badge.hidden {
+    display: none;
+}
+
+.offline-status-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #f1c40f;
+    box-shadow: 0 0 8px rgba(241, 196, 15, 0.65);
+    flex: 0 0 auto;
+}
+
+.offline-status-title {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.2;
+}
+
 .sidebar-button {
     width: 100%;
     padding: 12px;
